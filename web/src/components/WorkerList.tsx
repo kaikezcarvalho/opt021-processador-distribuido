@@ -18,7 +18,9 @@ export function WorkerList({ workers }: { workers: WorkerInfo[] }) {
             <span className="muted">
               {w.tarefaAtual ? `processando ${w.tarefaAtual.slice(0, 8)}` : 'ocioso'}
             </span>
-            <span className="count">{w.processadas} concluídas</span>
+            <span className="count">
+              {w.processadas} {w.processadas === 1 ? 'concluída' : 'concluídas'}
+            </span>
           </li>
         ))}
       </ul>

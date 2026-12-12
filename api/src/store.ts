@@ -85,12 +85,19 @@ export async function listWorkers(): Promise<WorkerInfo[]> {
     .sort((a, b) => a.iniciadoEm - b.iniciadoEm);
 }
 
-/** Apaga todas as tarefas. Retorna quantas foram removidas. */
+/**
+ * Apaga todas as tarefas. Retorna quantas foram removidas.
+ * Remove do índice só os ids lidos (ZREM), para não apagar por engano uma
+ * tarefa criada por outra requisição no meio da limpeza.
+ * Workers que estiverem processando uma tarefa apagada percebem na próxima
+ * escrita (ela não existe mais) e interrompem o trabalho.
+ */
 export async function clearTasks(): Promise<number> {
   const ids = await redis.zrange(redisKeys.taskIndex, 0, -1);
-  const pipeline = redis.pipeline();
+  if (ids.length === 0) return 0;
+  const pipeline = redis.multi();
   ids.forEach((id) => pipeline.del(redisKeys.task(id)));
-  pipeline.del(redisKeys.taskIndex);
+  pipeline.zrem(redisKeys.taskIndex, ...ids);
   await pipeline.exec();
   return ids.length;
 }

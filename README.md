@@ -12,9 +12,10 @@ O foco é mostrar, na prática, os conceitos de sistemas distribuídos:
 | **Balanceamento de carga** | `prefetch(1)`: o RabbitMQ entrega uma tarefa por vez a cada worker, sempre para quem está livre. |
 | **Tolerância a falhas** | *Ack* manual: se um worker morre no meio de uma tarefa, a mensagem volta para a fila e outro worker a termina. |
 | **Detecção de falhas** | Cada worker envia heartbeat ao Redis com TTL de 5 s. Se parar de enviar, some do painel sozinho. |
-| **Estado compartilhado** | O Redis guarda o estado das tarefas. Atualizações atômicas (`HINCRBY`, `MULTI`) evitam condições de corrida. |
-| **Durabilidade** | Fila `durable`, mensagens `persistent` e *publisher confirms*: uma tarefa aceita não se perde. |
-| **Encerramento elegante** | Com `docker stop` (SIGTERM), o worker termina a tarefa atual antes de sair. |
+| **Estado compartilhado** | O Redis guarda o estado das tarefas. Transações (`MULTI`) e scripts Lua atômicos evitam condições de corrida, como um worker gravar numa tarefa que a API acabou de apagar. |
+| **Durabilidade** | Fila `durable`, mensagens `persistent`, *publisher confirms* e volumes com persistência no RabbitMQ e no Redis (`appendonly`): uma tarefa aceita sobrevive ao reinício de qualquer componente. |
+| **Recuperação automática** | Se o RabbitMQ, o Redis ou a API reiniciarem, os serviços se reconectam sozinhos (`restart` do Docker e tentativas de reconexão). As tarefas continuam de onde pararam. |
+| **Encerramento elegante** | Com `docker stop` (SIGTERM), o worker termina a tarefa atual antes de sair e a API fecha as conexões. |
 
 ---
 
@@ -34,7 +35,7 @@ flowchart LR
 
 | Componente | Pasta | Papel |
 |---|---|---|
-| **Web** | `web/` | Painel React. Envia tarefas e consulta a API a cada 1 s. Em produção é servido pelo Nginx, que também repassa `/api` e `/docs` para a API. |
+| **Web** | `web/` | Painel React. Envia tarefas e consulta a API a cada 1 s. Em produção é servido pelo Nginx, que também repassa `/api`, `/docs`, `/health` e `/openapi.json` para a API. |
 | **API Gateway** | `api/` | Único ponto de entrada HTTP. Valida, grava a tarefa no Redis e publica na fila. Não processa nada. |
 | **RabbitMQ** | imagem oficial | Broker de mensagens. Guarda as tarefas até um worker confirmar que terminou. |
 | **Workers** | `worker/` | N réplicas idênticas. Consomem a fila, processam e gravam progresso e resultado no Redis. |
@@ -45,7 +46,9 @@ flowchart LR
 
 ## Interface do serviço
 
-Documentação interativa (Swagger): **http://localhost:8080/docs**. Especificação OpenAPI em `/openapi.json`, definida em [`api/src/openapi.ts`](api/src/openapi.ts).
+Documentação interativa (Swagger): **http://localhost:8080/docs**. Especificação OpenAPI em **http://localhost:8080/openapi.json**, definida em [`api/src/openapi.ts`](api/src/openapi.ts).
+
+Erros sempre vêm em JSON no formato `{ "erro": "mensagem" }`: `400` para entrada inválida (inclusive JSON malformado), `404` para tarefa ou rota inexistente, `503` se a fila cair no meio de um lote (com o campo `criadas`).
 
 ### Endpoints HTTP
 
@@ -53,9 +56,9 @@ Documentação interativa (Swagger): **http://localhost:8080/docs**. Especifica�
 |---|---|---|
 | `POST` | `/api/tarefas` | Cria uma tarefa. Corpo: `{ "tipo": "primos" \| "hash", "n": 1..5000000 }`. Responde `202`. |
 | `POST` | `/api/tarefas/lote` | Cria várias tarefas iguais. Corpo: `{ tipo, n, "quantidade": 1..100 }`. |
-| `GET` | `/api/tarefas?limite=50` | Lista as tarefas mais recentes. |
+| `GET` | `/api/tarefas?limite=50` | Lista as tarefas mais recentes (`limite` de 1 a 500). |
 | `GET` | `/api/tarefas/{id}` | Consulta uma tarefa (`404` se não existir). |
-| `DELETE` | `/api/tarefas` | Esvazia a fila e apaga o histórico. |
+| `DELETE` | `/api/tarefas` | Esvazia a fila e apaga o histórico. Workers que estavam processando uma tarefa apagada interrompem o trabalho. |
 | `GET` | `/api/workers` | Workers vivos (heartbeat válido). |
 | `GET` | `/api/estatisticas` | Mensagens na fila, consumidores, workers ativos e tarefas por status. |
 | `GET` | `/health` | Verifica se a API está no ar. |
@@ -152,11 +155,19 @@ sequenceDiagram
     W2->>Q: ack
 ```
 
-Se uma tarefa for reentregue mais de 3 vezes (`MAX_ATTEMPTS`), ela é marcada como `falhou`, para não ficar derrubando workers para sempre.
+Cada tarefa tem até 3 tentativas (`MAX_ATTEMPTS`). Se 3 workers caírem processando a mesma tarefa, a próxima entrega a marca como `falhou` (com `tentativas: 3`), para ela não ficar derrubando workers para sempre. Uma reentrega de tarefa que já tinha sido concluída é só confirmada, sem reprocessar.
 
 ### 3. Escalar
 
 `docker compose up -d --scale worker=6`: os novos workers se conectam à fila e passam a receber tarefas na hora. Nenhum outro componente precisa saber que eles existem.
+
+### 4. Reinício da infraestrutura
+
+| O que reinicia | O que acontece |
+|---|---|
+| **API** | Os workers continuam processando normalmente, porque não dependem dela. O painel mostra "API indisponível" e volta sozinho. |
+| **RabbitMQ** | API e workers perdem a conexão, saem com erro e o Docker os reinicia (`restart`). Eles se reconectam quando o broker volta. A fila e as mensagens persistem em volume. |
+| **Redis** | O cliente `ioredis` se reconecta sozinho. Os dados persistem (`appendonly`). Se uma escrita falhar no meio de uma tarefa, a mensagem volta para a fila em vez de virar falha. |
 
 ---
 
@@ -170,7 +181,7 @@ Se uma tarefa for reentregue mais de 3 vezes (`MAX_ATTEMPTS`), ela é marcada co
 | **RabbitMQ** (`amqplib`) | Fila de mensagens entre API e workers |
 | **Redis** (`ioredis`) | Estado compartilhado e heartbeats |
 | **React + Vite** | Painel web |
-| **Nginx** | Serve o front e faz o proxy de `/api` |
+| **Nginx** | Serve o front e faz o proxy para a API |
 | **Docker Compose** | Orquestra todos os serviços |
 | **tsx** | Executa TypeScript direto no Node, sem etapa de compilação |
 
@@ -190,23 +201,30 @@ docker compose up --build
 | http://localhost:8080/docs | Swagger |
 | http://localhost:15672 | Painel do RabbitMQ (usuário `guest`, senha `guest`) |
 
-Sobe com 3 workers. Se a porta 15672 já estiver em uso, troque-a: `RABBITMQ_UI_PORT=15673 docker compose up --build`.
+Sobe com 3 workers. Se a porta 15672 já estiver em uso (por outro RabbitMQ, por exemplo), troque-a. O link "RabbitMQ" do painel acompanha a troca:
+
+```bash
+RABBITMQ_UI_PORT=15673 docker compose up --build
+```
+
+Se usar outra porta, passe a mesma variável nos demais comandos `docker compose` (como o `--scale`), senão o compose tenta recriar o RabbitMQ na porta padrão.
 
 Para parar e apagar os dados: `docker compose down -v`.
 
 ### Roteiro de demonstração
 
-1. **Distribuição:** no painel, envie 10 tarefas `primos` com `n = 2000000`. Cada worker tem uma cor, e a tabela mostra quem pegou cada tarefa.
-2. **Escalar:** `docker compose up -d --scale worker=6`. Os novos workers aparecem no painel e a fila esvazia mais rápido.
+1. **Distribuição:** no painel, envie 10 tarefas `primos` com `n = 2000000`. Cada worker tem uma cor, e a tabela mostra quem pegou cada tarefa. As tarefas em processamento ficam no topo.
+2. **Escalar:** `docker compose up -d --scale worker=6`. Os novos workers aparecem no painel e a fila esvazia mais rápido. (O `--scale` também religa workers que você tiver derrubado antes, com o mesmo ID.)
 3. **Derrubar um worker no meio de uma tarefa:**
    ```bash
    docker ps --filter name=worker      # o ID do container é o nome do worker no painel
    docker kill <id-do-container>
    ```
-   A tarefa dele volta para a fila e é concluída por outro worker (coluna *Workers* mostra `a → b`, *Tentativas* = 2). O worker morto some do painel em até 5 s.
+   A tarefa dele volta para a fila e é concluída por outro worker (coluna *Workers* mostra `a → b`, *Tentativas* = 2). O worker morto some do painel em até 5 s e não volta sozinho, porque foi uma parada manual.
 4. **Encerramento elegante:** `docker stop <id>` faz o worker terminar a tarefa atual antes de sair.
-5. **Logs:** `docker compose logs -f worker` mostra cada worker processando e as reentregas.
-6. **Fila:** no painel do RabbitMQ (aba *Queues* → `tarefas`) dá para ver as mensagens *Ready* e *Unacked* e os consumidores.
+5. **Reiniciar o broker:** `docker compose restart rabbitmq`. Os workers caem, o Docker os sobe de novo e eles voltam a consumir a fila sem intervenção.
+6. **Logs:** `docker compose logs -f worker` mostra cada worker processando e as reentregas.
+7. **Fila:** no painel do RabbitMQ (aba *Queues* → `tarefas`) dá para ver as mensagens *Ready* e *Unacked* e os consumidores.
 
 ### Variáveis de ambiente
 
@@ -216,7 +234,7 @@ Para parar e apagar os dados: `docker compose down -v`.
 | `RABBITMQ_URL` | api, worker | `amqp://guest:guest@localhost:5672` | Conexão com o broker |
 | `REDIS_URL` | api, worker | `redis://localhost:6379` | Conexão com o Redis |
 | `STEP_DELAY_MS` | worker | `250` | Pausa entre as 20 etapas de uma tarefa. Faz cada tarefa durar alguns segundos, o que dá tempo de derrubar um worker no meio na demo. |
-| `RABBITMQ_UI_PORT` | compose | `15672` | Porta do painel do RabbitMQ no host |
+| `RABBITMQ_UI_PORT` | compose | `15672` | Porta do painel do RabbitMQ no host (também usada no link do painel web) |
 
 ### Verificar tipos
 
@@ -255,5 +273,7 @@ O mesmo vale para `worker/` e `web/`.
 
 - **Fila em vez de chamada direta (RPC):** a API não precisa saber quantos workers existem nem se estão vivos. O broker guarda as tarefas até alguém processar.
 - **Ack só no fim:** garante a entrega *at-least-once*. Uma tarefa pode ser processada mais de uma vez se um worker cair, mas nunca se perde. As tarefas são determinísticas, então reprocessar dá o mesmo resultado.
+- **Erro da tarefa × erro de infraestrutura:** se a entrada da tarefa é inválida, ela vira `falhou` (reprocessar não adianta). Se o problema é a infraestrutura (Redis fora, por exemplo), a mensagem volta para a fila para ser tentada de novo.
+- **Escritas condicionais no Redis:** o worker só grava numa tarefa que ainda existe (script Lua atômico). Assim, "Limpar tudo" no meio do processamento não deixa registros pela metade.
 - **Redis para o estado:** a fila serve para distribuir trabalho, não para consultar. O Redis permite que a API responda "como está a tarefa X?" sem tocar na fila.
 - **Polling no front:** simples e suficiente para atualizar a cada 1 s. WebSocket/SSE seria a evolução natural.

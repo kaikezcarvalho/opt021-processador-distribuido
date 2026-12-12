@@ -1,29 +1,40 @@
 # Sobe o sistema inteiro: broker, estado compartilhado, API, workers e front-end.
 #   docker compose up --build
 #   docker compose up -d --scale worker=5   # muda o número de workers
+#   docker compose down -v                  # para tudo e apaga os dados
 
 services:
   # Broker de mensagens. Painel de administração em http://localhost:15672 (guest/guest).
   # A porta AMQP (5672) fica só na rede interna; a do painel pode ser trocada com RABBITMQ_UI_PORT.
+  # hostname fixo + volume: a fila durável sobrevive mesmo se o container for recriado.
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
+    hostname: rabbitmq
     ports:
       - "${RABBITMQ_UI_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
       timeout: 5s
       retries: 20
+    restart: unless-stopped
 
   # Estado compartilhado: status das tarefas e registro de workers vivos.
   # Sem porta publicada: só os containers da rede interna acessam.
+  # appendonly: cada escrita vai para disco, então um restart não perde tarefas.
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
       timeout: 3s
       retries: 20
+    restart: unless-stopped
 
   # Gateway HTTP: recebe tarefas, publica na fila e consulta o estado. Swagger em /docs.
   api:
@@ -44,7 +55,10 @@ services:
     restart: unless-stopped
 
   # Processadores. Sem porta exposta: só conversam com o RabbitMQ e o Redis.
-  # Sem política de restart, para que um worker derrubado na demo continue fora.
+  # restart on-failure: um worker que cai sozinho (ex.: RabbitMQ reiniciou) volta
+  # automaticamente. Um worker parado com `docker kill`/`docker stop` conta como
+  # parada manual e continua fora, o que permite demonstrar a falha.
+  # stop_grace_period: tempo para terminar a tarefa atual no `docker stop`.
   worker:
     build:
       context: .
@@ -58,15 +72,25 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    restart: on-failure
+    stop_grace_period: 30s
     deploy:
       replicas: 3
 
-  # Painel React servido pelo Nginx, que também repassa /api e /docs para a API.
+  # Painel React servido pelo Nginx, que também repassa /api, /docs, /health e
+  # /openapi.json para a API.
   web:
     build:
       context: .
       dockerfile: web/Dockerfile
+      args:
+        RABBITMQ_UI_PORT: ${RABBITMQ_UI_PORT:-15672}
     ports:
       - "8080:80"
     depends_on:
       - api
+    restart: unless-stopped
+
+volumes:
+  rabbitmq-data:
+  redis-data:

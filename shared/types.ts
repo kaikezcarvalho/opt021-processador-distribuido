@@ -10,7 +10,10 @@
 /** Nome da fila no RabbitMQ onde a API publica as tarefas. */
 export const TASK_QUEUE = 'tarefas';
 
-/** Quantas vezes uma tarefa pode ser entregue a um worker antes de ser marcada como falha. */
+/**
+ * Quantos workers podem tentar processar uma tarefa. Se todos caírem no meio,
+ * a próxima entrega a marca como falha (tentativas fica igual a este valor).
+ */
 export const MAX_ATTEMPTS = 3;
 
 /** Tempo (segundos) que o registro de um worker dura no Redis sem novo heartbeat. */

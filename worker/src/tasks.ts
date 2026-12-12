@@ -14,7 +14,14 @@ export type ProgressCallback = (percent: number) => Promise<void>;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Executa a tarefa e devolve o resultado em texto. Lança erro se o tipo for desconhecido. */
+/**
+ * Erro da própria tarefa (entrada impossível de processar). Reprocessar não adianta,
+ * então ela é marcada como "falhou". Qualquer outro erro é tratado como falha de
+ * infraestrutura e a mensagem volta para a fila.
+ */
+export class TaskError extends Error {}
+
+/** Executa a tarefa e devolve o resultado em texto. Lança TaskError se o tipo for desconhecido. */
 export async function runTask(
   message: TaskMessage,
   onProgress: ProgressCallback,
@@ -26,7 +33,7 @@ export async function runTask(
     case 'hash':
       return iterateHash(message.id, message.n, onProgress, stepDelayMs);
     default:
-      throw new Error(`tipo de tarefa desconhecido: ${String(message.tipo)}`);
+      throw new TaskError(`tipo de tarefa desconhecido: ${String(message.tipo)}`);
   }
 }
 

@@ -11,6 +11,9 @@
  *   worker morrer no meio, o RabbitMQ devolve a mensagem para outro worker;
  * - heartbeat com TTL no Redis: o painel sabe quais workers estão vivos sem
  *   nenhum worker precisar avisar que caiu;
+ * - escritas condicionais (scripts Lua): o worker só atualiza uma tarefa que
+ *   ainda existe, então uma limpeza feita pela API no meio do processamento
+ *   não deixa registros pela metade;
  * - limite de tentativas: uma tarefa que derruba workers repetidamente é
  *   marcada como falha em vez de circular para sempre.
  */
@@ -30,12 +33,27 @@ import {
 } from '../../shared/types';
 import { retry } from '../../shared/retry';
 import { config } from './config';
-import { runTask } from './tasks';
+import { TaskError, runTask } from './tasks';
 
 /** No Docker o hostname é o id do container: o mesmo que aparece em `docker ps`. */
 const WORKER_ID = os.hostname();
 
 const redis = new Redis(config.redisUrl);
+
+/**
+ * Scripts Lua rodam de forma atômica dentro do Redis: entre o EXISTS e a escrita
+ * nenhum outro cliente (por exemplo, a API apagando tudo) consegue intervir.
+ */
+const UPDATE_IF_EXISTS = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+  redis.call('HSET', KEYS[1], unpack(ARGV))
+  return 1`;
+const INCR_IF_EXISTS = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+  return redis.call('HINCRBY', KEYS[1], ARGV[1], 1)`;
+
+/** A tarefa foi apagada (DELETE /api/tarefas) enquanto este worker a processava. */
+class TaskDeletedError extends Error {}
 
 /** Estado local deste worker, publicado no heartbeat. */
 const state = {
@@ -43,71 +61,101 @@ const state = {
   processadas: 0,
   tarefaAtual: null as string | null,
 };
+let shuttingDown = false;
 
 const log = (text: string) => console.log(`[worker ${WORKER_ID}] ${text}`);
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Renova o registro deste worker no Redis. Se parar de ser chamado, a chave expira. */
 async function heartbeat(): Promise<void> {
+  if (shuttingDown) return;
   const info: WorkerInfo = { id: WORKER_ID, ...state, ultimoSinal: Date.now() };
   await redis.set(redisKeys.worker(WORKER_ID), JSON.stringify(info), 'EX', WORKER_TTL_SECONDS);
 }
 
-async function updateTask(id: string, fields: Partial<Task>): Promise<void> {
-  await redis.hset(redisKeys.task(id), encodeTask(fields));
+/** Atualiza campos da tarefa só se ela ainda existir. Retorna false se ela foi apagada. */
+async function updateTask(id: string, fields: Partial<Task>): Promise<boolean> {
+  const args = Object.entries(encodeTask(fields)).flat();
+  return (await redis.eval(UPDATE_IF_EXISTS, 1, redisKeys.task(id), ...args)) === 1;
 }
 
 /**
  * Processa uma tarefa do início ao fim, registrando cada mudança de estado no Redis.
- * Erros da própria tarefa viram status "falhou". Erros de infraestrutura (Redis fora)
- * sobem para quem chamou, que devolve a mensagem para a fila.
+ *
+ * - Erro da própria tarefa (TaskError): marca "falhou" e a mensagem é confirmada.
+ * - Tarefa apagada no meio: interrompe e a mensagem é confirmada (descartada).
+ * - Qualquer outro erro (Redis fora, por exemplo): sobe para quem chamou, que
+ *   devolve a mensagem para a fila para ser tentada de novo.
  */
 async function handle(message: TaskMessage): Promise<void> {
   const key = redisKeys.task(message.id);
+  const current = decodeTask(await redis.hgetall(key));
 
-  // A tarefa pode ter sido apagada (DELETE /api/tarefas) enquanto esperava na fila.
-  if (!(await redis.exists(key))) {
+  // Apagada (DELETE /api/tarefas) enquanto esperava na fila.
+  if (!current) {
     log(`tarefa ${message.id} não existe mais, descartando`);
     return;
   }
 
-  // HINCRBY é atômico: conta quantas vezes esta tarefa já foi entregue.
-  const tentativas = await redis.hincrby(key, 'tentativas', 1);
-  const task = decodeTask(await redis.hgetall(key))!;
+  // Já finalizada: acontece se um worker gravou o resultado e caiu antes do ack.
+  if (current.status === 'concluida' || current.status === 'falhou') {
+    log(`tarefa ${message.id} já estava ${current.status}, ignorando reentrega`);
+    return;
+  }
 
-  if (tentativas > MAX_ATTEMPTS) {
-    log(`tarefa ${message.id} excedeu ${MAX_ATTEMPTS} tentativas, marcando como falha`);
+  // Já teve MAX_ATTEMPTS chances e nenhum worker conseguiu terminar.
+  if (current.tentativas >= MAX_ATTEMPTS) {
+    log(`tarefa ${message.id} falhou ${MAX_ATTEMPTS} vezes, desistindo`);
     await updateTask(message.id, {
       status: 'falhou',
-      erro: `excedeu ${MAX_ATTEMPTS} tentativas`,
+      erro: `nenhum worker concluiu após ${MAX_ATTEMPTS} tentativas`,
       finalizadaEm: Date.now(),
     });
     return;
   }
 
+  const tentativas = Number(await redis.eval(INCR_IF_EXISTS, 1, key, 'tentativas'));
+  const started =
+    tentativas > 0 &&
+    (await updateTask(message.id, {
+      status: 'processando',
+      worker: WORKER_ID,
+      workers: [...current.workers, WORKER_ID],
+      progresso: 0,
+      iniciadaEm: Date.now(),
+    }));
+  if (!started) {
+    log(`tarefa ${message.id} foi apagada, descartando`);
+    return;
+  }
+
   log(`processando ${message.tipo}(${message.n}) id=${message.id} tentativa=${tentativas}`);
-  await updateTask(message.id, {
-    status: 'processando',
-    worker: WORKER_ID,
-    workers: [...task.workers, WORKER_ID],
-    progresso: 0,
-    iniciadaEm: Date.now(),
-  });
   state.tarefaAtual = message.id;
-  await heartbeat();
+  heartbeat().catch(() => {});
 
   try {
     const resultado = await runTask(
       message,
-      (progresso) => updateTask(message.id, { progresso }),
+      async (progresso) => {
+        if (!(await updateTask(message.id, { progresso }))) throw new TaskDeletedError();
+      },
       config.stepDelayMs,
     );
-    await updateTask(message.id, { status: 'concluida', progresso: 100, resultado, finalizadaEm: Date.now() });
-    state.processadas++;
-    log(`concluída id=${message.id}`);
+    if (await updateTask(message.id, { status: 'concluida', progresso: 100, resultado, finalizadaEm: Date.now() })) {
+      state.processadas++;
+      log(`concluída id=${message.id}`);
+    }
   } catch (err) {
-    const erro = err instanceof Error ? err.message : String(err);
-    await updateTask(message.id, { status: 'falhou', erro, finalizadaEm: Date.now() });
-    log(`falhou id=${message.id}: ${erro}`);
+    if (err instanceof TaskDeletedError) {
+      log(`tarefa ${message.id} apagada durante o processamento, interrompendo`);
+      return;
+    }
+    if (err instanceof TaskError) {
+      await updateTask(message.id, { status: 'falhou', erro: err.message, finalizadaEm: Date.now() });
+      log(`falhou id=${message.id}: ${err.message}`);
+      return;
+    }
+    throw err;
   } finally {
     state.tarefaAtual = null;
   }
@@ -124,12 +172,17 @@ async function main(): Promise<void> {
     heartbeat().catch((err) => log(`falha no heartbeat: ${err.message}`));
   }, 1000);
 
-  let shuttingDown = false;
   let inFlight: Promise<void> | null = null;
+  /** Recebeu SIGTERM/SIGINT: não aceita novas tarefas. */
+  let stopping = false;
 
+  // Sem broker não há o que fazer: sai com erro e o Docker (restart: on-failure)
+  // sobe o worker de novo, que reconecta quando o RabbitMQ voltar.
+  connection.on('error', (err) => log(`erro na conexão com o RabbitMQ: ${err.message}`));
+  channel.on('error', (err) => log(`erro no canal do RabbitMQ: ${err.message}`));
   connection.on('close', () => {
     if (!shuttingDown) {
-      log('conexão com o RabbitMQ perdida, encerrando');
+      log('conexão com o RabbitMQ perdida, encerrando para ser reiniciado');
       process.exit(1);
     }
   });
@@ -137,7 +190,15 @@ async function main(): Promise<void> {
   const { consumerTag } = await channel.consume(
     TASK_QUEUE,
     (raw) => {
-      if (!raw) return; // o broker cancelou o consumidor
+      if (!raw) {
+        // O broker cancelou o consumidor (ex.: fila apagada). Reinicia para redeclarar.
+        log('consumidor cancelado pelo broker, encerrando para ser reiniciado');
+        process.exit(1);
+      }
+      if (stopping) {
+        channel.nack(raw, false, true); // chegou durante o desligamento: devolve
+        return;
+      }
 
       let message: TaskMessage;
       try {
@@ -153,9 +214,10 @@ async function main(): Promise<void> {
 
       inFlight = handle(message)
         .then(() => channel.ack(raw))
-        .catch((err) => {
-          // Falha de infraestrutura: devolve para a fila para ser tentada de novo.
+        .catch(async (err) => {
+          // Falha de infraestrutura: espera um pouco e devolve para a fila.
           log(`erro ao processar id=${message.id}: ${err.message}. Devolvendo à fila`);
+          await sleep(1000);
           channel.nack(raw, false, true);
         })
         .finally(() => {
@@ -173,11 +235,12 @@ async function main(): Promise<void> {
    * a reentrega do RabbitMQ.
    */
   const shutdown = async (signal: string) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+    if (stopping) return;
+    stopping = true;
     log(`${signal} recebido, terminando a tarefa atual antes de sair`);
     await channel.cancel(consumerTag);
     if (inFlight) await inFlight;
+    shuttingDown = true;
     clearInterval(heartbeatTimer);
     await redis.del(redisKeys.worker(WORKER_ID));
     await channel.close();

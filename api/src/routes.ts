@@ -87,7 +87,13 @@ router.post(
     }
 
     const tasks: Task[] = [];
-    for (let i = 0; i < quantidade; i++) tasks.push(await submitTask(body.tipo, body.n));
+    try {
+      for (let i = 0; i < quantidade; i++) tasks.push(await submitTask(body.tipo, body.n));
+    } catch (err) {
+      // Falhou no meio: informa quantas já foram aceitas, para o cliente não reenviar todas.
+      console.error('[api] falha no lote:', err);
+      return res.status(503).json({ erro: 'fila indisponível, lote enviado em parte', criadas: tasks.length });
+    }
     res.status(202).json(tasks);
   }),
 );
@@ -96,7 +102,10 @@ router.post(
 router.get(
   '/tarefas',
   asyncRoute(async (req, res) => {
-    const limite = Math.min(Math.max(Number(req.query.limite) || 50, 1), 500);
+    const limite = req.query.limite === undefined ? 50 : Number(req.query.limite);
+    if (!Number.isInteger(limite) || limite < 1 || limite > 500) {
+      return res.status(400).json({ erro: '"limite" deve ser um inteiro entre 1 e 500' });
+    }
     res.json(await listTasks(limite));
   }),
 );

@@ -41,6 +41,9 @@ export const openapi = {
         responses: {
           202: {
             description: 'Tarefa aceita e enfileirada',
+            headers: {
+              Location: { description: 'URL para consultar a tarefa', schema: { type: 'string' } },
+            },
             content: { 'application/json': { schema: { $ref: '#/components/schemas/Tarefa' } } },
           },
           400: errorResponse('Entrada inválida'),
@@ -50,7 +53,7 @@ export const openapi = {
         tags: ['Tarefas'],
         summary: 'Lista as tarefas mais recentes',
         parameters: [
-          { name: 'limite', in: 'query', schema: { type: 'integer', default: 50, maximum: 500 } },
+          { name: 'limite', in: 'query', schema: { type: 'integer', default: 50, minimum: 1, maximum: 500 } },
         ],
         responses: {
           200: {
@@ -61,6 +64,7 @@ export const openapi = {
               },
             },
           },
+          400: errorResponse('"limite" fora da faixa ou não inteiro'),
         },
       },
       delete: {
@@ -107,6 +111,17 @@ export const openapi = {
             },
           },
           400: errorResponse('Entrada inválida'),
+          503: {
+            description: 'Fila indisponível no meio do lote; `criadas` diz quantas foram aceitas',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: { erro: { type: 'string' }, criadas: { type: 'integer' } },
+                },
+              },
+            },
+          },
         },
       },
     },

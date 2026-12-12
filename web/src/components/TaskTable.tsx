@@ -1,6 +1,8 @@
 /**
- * Tabela das tarefas recentes. A coluna "Workers" mostra o histórico:
- * se um worker caiu no meio, aparece "a → b" e tentativas = 2.
+ * Tabela das tarefas recentes: em processamento primeiro, depois pendentes,
+ * depois finalizadas (cada grupo da mais nova para a mais antiga).
+ * A coluna "Workers" mostra o histórico: se um worker caiu no meio,
+ * aparece "a → b" e tentativas = 2.
  */
 import type { Task, TaskStatus } from '../../../shared/types';
 import { workerColor } from '../api';
@@ -11,6 +13,9 @@ const STATUS_LABEL: Record<TaskStatus, string> = {
   concluida: 'Concluída',
   falhou: 'Falhou',
 };
+
+/** Ordem na tabela: o que está acontecendo agora fica em cima. */
+const STATUS_ORDER: Record<TaskStatus, number> = { processando: 0, pendente: 1, concluida: 2, falhou: 2 };
 
 /** Duração da última tentativa (em andamento ou finalizada). */
 function duration(task: Task): string {
@@ -44,7 +49,7 @@ export function TaskTable({ tasks }: { tasks: Task[] }) {
                 <td colSpan={9} className="muted">Nenhuma tarefa ainda.</td>
               </tr>
             )}
-            {tasks.map((task) => (
+            {[...tasks].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]).map((task) => (
               <tr key={task.id}>
                 <td><code>{task.id.slice(0, 8)}</code></td>
                 <td>{task.tipo}</td>
