@@ -1,0 +1,21 @@
+{
+  "name": "processador-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Worker: consome tarefas do RabbitMQ, processa e grava o resultado no Redis",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node --import tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "amqplib": "^0.10.5",
+    "ioredis": "^5.4.2",
+    "tsx": "^4.19.2"
+  },
+  "devDependencies": {
+    "@types/amqplib": "^0.10.6",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}

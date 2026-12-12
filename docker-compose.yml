@@ -1,0 +1,72 @@
+# Sobe o sistema inteiro: broker, estado compartilhado, API, workers e front-end.
+#   docker compose up --build
+#   docker compose up -d --scale worker=5   # muda o número de workers
+
+services:
+  # Broker de mensagens. Painel de administração em http://localhost:15672 (guest/guest).
+  # A porta AMQP (5672) fica só na rede interna; a do painel pode ser trocada com RABBITMQ_UI_PORT.
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    ports:
+      - "${RABBITMQ_UI_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Estado compartilhado: status das tarefas e registro de workers vivos.
+  # Sem porta publicada: só os containers da rede interna acessam.
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Gateway HTTP: recebe tarefas, publica na fila e consulta o estado. Swagger em /docs.
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    environment:
+      PORT: 3000
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "3000:3000"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Processadores. Sem porta exposta: só conversam com o RabbitMQ e o Redis.
+  # Sem política de restart, para que um worker derrubado na demo continue fora.
+  worker:
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+    environment:
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      REDIS_URL: redis://redis:6379
+      STEP_DELAY_MS: 250
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 3
+
+  # Painel React servido pelo Nginx, que também repassa /api e /docs para a API.
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    ports:
+      - "8080:80"
+    depends_on:
+      - api

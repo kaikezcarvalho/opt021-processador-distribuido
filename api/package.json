@@ -1,0 +1,27 @@
+{
+  "name": "processador-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "API Gateway: recebe tarefas via HTTP, publica no RabbitMQ e consulta o estado no Redis",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node --import tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "amqplib": "^0.10.5",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "ioredis": "^5.4.2",
+    "swagger-ui-express": "^5.0.1",
+    "tsx": "^4.19.2"
+  },
+  "devDependencies": {
+    "@types/amqplib": "^0.10.6",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.10.2",
+    "@types/swagger-ui-express": "^4.1.7",
+    "typescript": "^5.7.2"
+  }
+}
